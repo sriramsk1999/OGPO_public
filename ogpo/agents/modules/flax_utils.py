@@ -133,7 +133,28 @@ class TrainState(flax.struct.PyTreeNode):
         )
 
         return self.apply_gradients(grads=grads), info
-    
+
+
+class TrainStateWithStats(TrainState):
+    """TrainState that also carries BatchNorm running statistics as a pytree (updatable inside jit).
+
+    Calls pass `batch_stats` alongside params, so eval-mode calls use the running statistics.
+    Training-mode calls add `train=True, mutable=['batch_stats']` and get the new statistics back.
+    """
+    batch_stats: Any = None
+
+    def __call__(self, *args, params=None, method=None, **kwargs):
+        if params is None:
+            params = self.params
+        variables = {'params': params, 'batch_stats': self.batch_stats}
+        if method is not None:
+            method_name = getattr(self.model_def, method)
+        else:
+            method_name = None
+
+        return self.apply_fn(variables, *args, method=method_name, **kwargs)
+
+
 class TrainStateSimBa(flax.struct.PyTreeNode):
     step: int
     apply_fn: Any = nonpytree_field()

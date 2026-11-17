@@ -10,7 +10,8 @@ import jax.numpy as jnp
 import optax
 
 from ogpo.networks.encoders import encoder_modules, vit_encoder_modules
-from ogpo.agents.modules.flax_utils import ModuleDict, TrainState, nonpytree_field
+from ogpo.agents.modules.flax_utils import ModuleDict, TrainState, TrainStateWithStats, nonpytree_field
+from ogpo.networks.flash_critic import FlashCritic, normalize_flash_params, categorical_td_target
 from ogpo.networks import (
     ActorVectorField, Value, ActorVectorFieldTF, ValueTF,
     ActorVectorFieldSimBa, ValueSimBa, NoiseInjectionNetwork,
@@ -78,6 +79,7 @@ class OGPOAgent(flax.struct.PyTreeNode):
     pi_slow_params: Any = None
     chi_po_drift: Any = None  # scalar: latest mean chi2_ratio from actor, used by critic
     one_step_network: Optional[TrainState] = None
+    reward_scale: Any = None  # critic_type=flash: divisor applied to rewards; Q is predicted in these units
 
     def _encode_for_actor(self, observations, images=None, params=None, use_target=False):
         """Encode observations for actor. Returns encoded obs (flat features)."""
@@ -463,7 +465,11 @@ class OGPOAgent(flax.struct.PyTreeNode):
 
         subsample_rngs = jax.random.split(rng, actions.shape[0])
         vmapped_critic = jax.vmap(compute_q_for_group, in_axes=(0, 0))
-        return vmapped_critic(actions, subsample_rngs)  # [G, batch], [G, M, batch]
+        q_agg, q_full = vmapped_critic(actions, subsample_rngs)  # [G, batch], [G, M, batch]
+        if self.reward_scale is not None:
+            # Flash critic predicts in reward-normalized units; the actor sees raw-reward units.
+            q_agg, q_full = q_agg * self.reward_scale, q_full * self.reward_scale
+        return q_agg, q_full
 
     def _compute_advantages(self, obs: jnp.ndarray, actions: jnp.ndarray, rng: jnp.ndarray,
                             obs_encoded: jnp.ndarray = None, images: jnp.ndarray = None,
@@ -486,8 +492,12 @@ class OGPOAgent(flax.struct.PyTreeNode):
             advantages = q_agg - v_agg[None, :]  # (G, B)
             if self.config.get('normalize_group', False):
                 advantages = advantages / (advantages.std(axis=0, keepdims=True) + 1e-8)
-            return jax.lax.stop_gradient(advantages), q_agg
-        return compute_ogpo_advantages(q_agg, q_full, self.config)
+            return jax.lax.stop_gradient(advantages), q_agg, {}
+        advantages, q_out = compute_ogpo_advantages(q_agg, q_full, self.config)
+        # Fraction of sampled actions whose per-critic advantages disagree in sign (what CA zeroes out).
+        adv_per_q = q_full - q_full.mean(axis=0, keepdims=True)  # [G, M, batch]
+        sign_disagree = (adv_per_q.min(axis=1) < 0) & (adv_per_q.max(axis=1) > 0)
+        return advantages, q_out, {'adv_sign_disagree': sign_disagree.mean()}
 
     def _compute_bc_loss(self, rng, grad_params, batch, batch_success, success_flag, obs_encoded=None, batch_success_encoded=None, images=None, images_success=None):
         rng, key = jax.random.split(rng)
@@ -518,6 +528,7 @@ class OGPOAgent(flax.struct.PyTreeNode):
         old_lp = jnp.float32(0.0)
         adv = jnp.zeros(1)
         adv_pre = jnp.zeros(1)
+        adv_info = {}
         sigmas = jnp.float32(0.0)
         actions = jnp.zeros(1)
         pg_stats = {}
@@ -566,7 +577,7 @@ class OGPOAgent(flax.struct.PyTreeNode):
                     adv, adv_pre = compute_chi_po_advantages(q_full, chi2_ratio, beta, self.config)
                     info_extra = {'chi_po_beta': beta, 'chi_po_chi2_ratio_mean': chi2_ratio.mean()}
                 else:
-                    adv, adv_pre = self._compute_advantages(obs, actions, adv_rng, images=images, critic_obs=c_obs, critic_images=c_images)
+                    adv, adv_pre, adv_info = self._compute_advantages(obs, actions, adv_rng, images=images, critic_obs=c_obs, critic_images=c_images)
 
                 rng, awr_rng = jax.random.split(rng)
                 awr_n_mc = self.config.get('awr_n_mc', 16)
@@ -625,7 +636,7 @@ class OGPOAgent(flax.struct.PyTreeNode):
                     adv, adv_pre = compute_chi_po_advantages(q_full, chi2_ratio, beta, self.config)
                     info_extra = {'chi_po_beta': beta, 'chi_po_chi2_ratio_mean': chi2_ratio.mean()}
                 else:
-                    adv, adv_pre = self._compute_advantages(obs, actions, adv_rng, images=images, critic_obs=c_obs, critic_images=c_images)
+                    adv, adv_pre, adv_info = self._compute_advantages(obs, actions, adv_rng, images=images, critic_obs=c_obs, critic_images=c_images)
 
                 rng, ratio_rng = jax.random.split(rng)
                 def compute_ratio_single(actions_g, rng_g):
@@ -722,7 +733,7 @@ class OGPOAgent(flax.struct.PyTreeNode):
                 actions, chains, old_lp, sigmas = self._sample_actions(obs, sample_rng, use_target=True, num_samples=G, obs_encoded=obs_encoded, images=images)
 
                 rng, adv_rng = jax.random.split(rng)
-                adv, adv_pre = self._compute_advantages(obs, actions, adv_rng, images=images, critic_obs=c_obs, critic_images=c_images)
+                adv, adv_pre, adv_info = self._compute_advantages(obs, actions, adv_rng, images=images, critic_obs=c_obs, critic_images=c_images)
                 lp, entropy_rate_est, info_vmapped = self._compute_current_log_probs(obs, chains, grad_params, obs_encoded=obs_encoded)
 
                 lp = lp.reshape(-1)  # [G * batch]
@@ -775,6 +786,8 @@ class OGPOAgent(flax.struct.PyTreeNode):
             'adv_min': adv.min(),
             'adv_max': adv.max(),
             'adv_std': adv.std(),
+            'adv_zero_frac': jnp.mean(adv == 0),
+            **adv_info,
             'adv_pre_norm': adv_pre.mean(),
             'adv_pre_min': adv_pre.min(),
             'adv_pre_max': adv_pre.max(),
@@ -1401,6 +1414,102 @@ class OGPOAgent(flax.struct.PyTreeNode):
                 'next_q_mean': next_q.mean(), **stats
             }
 
+    def flash_critic_loss(self, batch: dict, grad_params: flax.core.FrozenDict,
+                          rng: jnp.ndarray) -> Tuple[jnp.ndarray, Tuple[dict, Any]]:
+        """FlashSAC-style TD loss (critic_type=flash). Returns (loss, (info, new_batch_stats)).
+
+        With flash_cross_batch, critic and target both run in training mode on [(s, a); (s', a')]
+        so predictions and bootstrap targets share BatchNorm statistics, as in FlashSAC.
+        """
+        if self.config["action_chunking"]:
+            batch_actions = jnp.reshape(batch["actions"], (batch["actions"].shape[0], -1))
+        else:
+            batch_actions = batch["actions"][..., 0, :]
+
+        rng, sample_rng, agg_rng = jax.random.split(rng, 3)
+        obs = self._get_critic_obs(batch)
+        next_obs = self._get_critic_next_obs(batch)
+        next_actor_obs = self._encode_for_actor(batch['next_observations'], images=batch.get('next_images'), use_target=True)
+        next_actions = self.sample_actions(next_actor_obs, rng=sample_rng, is_encoded=True)
+
+        rewards = batch['rewards'][..., -1] if batch['rewards'].ndim > 1 else batch['rewards']
+        masks = batch['masks'][..., -1] if batch['masks'].ndim > 1 else batch['masks']
+        rewards = rewards / self.reward_scale
+        gamma = self.config['discount'] ** self.config['horizon_length']
+
+        critic_fn = self.critic_network.select('critic')
+        target_fn = self.critic_network.select('target_critic')
+        train_kw = dict(return_logits=True, train=True, mutable=['batch_stats'])
+        batch_size = obs.shape[0]
+        if self.config.get('flash_cross_batch', True):
+            obs_all = jnp.concatenate([obs, next_obs], axis=0)
+            act_all = jnp.concatenate([batch_actions, next_actions], axis=0)
+            (next_q, next_lp), target_vars = target_fn(obs_all, actions=act_all, **train_kw)
+            next_q = next_q[:, batch_size:]
+            next_lp = None if next_lp is None else next_lp[:, batch_size:]
+            (q, lp), critic_vars = critic_fn(obs_all, actions=act_all, params=grad_params, **train_kw)
+            q = q[:, :batch_size]
+            lp = None if lp is None else lp[:, :batch_size]
+        else:
+            (next_q, next_lp), target_vars = target_fn(next_obs, actions=next_actions, **train_kw)
+            (q, lp), critic_vars = critic_fn(obs, actions=batch_actions, params=grad_params, **train_kw)
+        next_q = jax.lax.stop_gradient(next_q)
+
+        # Target ensemble: 'mean' mixes the members' distributions; 'min'/'subsample' use the member
+        # with the lowest expected Q for each sample (FlashSAC's clipped double Q).
+        q_agg = self.config['q_agg']
+        if q_agg == 'subsample':
+            idxs = jax.random.randint(agg_rng, (2,), 0, self.config.num_qs)
+            next_q = next_q[idxs]
+            next_lp = None if next_lp is None else next_lp[idxs]
+        if q_agg == 'mean':
+            sel = None
+            next_q_agg = next_q.mean(axis=0)
+        else:
+            sel = jnp.argmin(next_q, axis=0)  # (B,)
+            next_q_agg = jnp.take_along_axis(next_q, sel[None], axis=0)[0]
+
+        valid = batch.get('valid')
+        if valid is None:
+            valid = jnp.ones(batch_size)
+        elif valid.ndim > 1:
+            valid = valid[..., -1]
+
+        if lp is not None:
+            next_probs = jnp.exp(jax.lax.stop_gradient(next_lp))  # (N, B, K)
+            if sel is None:
+                next_probs = next_probs.mean(axis=0)
+            else:
+                sel_idx = jnp.broadcast_to(sel[None, :, None], (1, *next_probs.shape[1:]))
+                next_probs = jnp.take_along_axis(next_probs, sel_idx, axis=0)[0]
+            target_probs = categorical_td_target(next_probs, rewards, masks, gamma, self.config.get('flash_g_max', 5.0))
+            per_sample = -jnp.sum(target_probs[None] * lp, axis=-1)  # (N, B)
+            edge_mass = (target_probs[:, 0] + target_probs[:, -1]).mean()
+        else:
+            target_q = rewards + gamma * masks * next_q_agg
+            per_sample = jnp.square(q - target_q[None])
+            edge_mass = jnp.float32(0.0)
+        td_loss = jnp.mean(per_sample * valid[None])
+
+        new_batch_stats = dict(self.critic_network.batch_stats)
+        for vars_out, module in ((critic_vars, 'modules_critic'), (target_vars, 'modules_target_critic')):
+            stats = vars_out.get('batch_stats', {})
+            if module in stats:
+                new_batch_stats[module] = stats[module]
+
+        scale = self.reward_scale
+        info = {
+            'td_loss': td_loss,
+            'q_mean': q.mean() * scale, 'q_max': q.max() * scale, 'q_min': q.min() * scale,
+            'next_q_mean': next_q_agg.mean() * scale,
+            'q_mean_normalized': q.mean(),
+            'q_ensemble_std': q.std(axis=0).mean() * scale,
+            'reward_scale': scale,
+            'target_edge_mass': edge_mass,
+            'next_actions': next_actions.mean(), 'next_actions_std': next_actions.std(),
+        }
+        return td_loss, (info, new_batch_stats)
+
     def actor_total_loss(
         self,
         batch: dict,
@@ -1579,6 +1688,9 @@ class OGPOAgent(flax.struct.PyTreeNode):
                 return (loss, info), new_model_state
             new_critic_state, critic_info = agent.critic_network.apply_loss_fn(critic_loss_fn)
             agent._critic_target_update(new_critic_state)
+        elif agent.config.get('critic_type', 'mlp') == 'flash':
+            agent, critic_info = OGPOAgent._flash_critic_step(agent, batch, rng2)
+            new_critic_state = agent.critic_network
         elif use_sb_q:
             # Two TD updates: one on RB batch, one on SB batch (guarded on success_flag).
             agent, critic_info = OGPOAgent.critic_update_sb(
@@ -1699,11 +1811,28 @@ class OGPOAgent(flax.struct.PyTreeNode):
         """Apply gradient update to critic network only."""
         batch = batch_tuple
         new_rng, sample_rng = jax.random.split(agent.rng)
+        if agent.config.get('critic_type', 'mlp') == 'flash':
+            agent, critic_info = OGPOAgent._flash_critic_step(agent, batch, sample_rng)
+            return agent.replace(rng=new_rng), critic_info
         def critic_loss_fn(p):
             return agent.critic_total_loss(batch, p, sample_rng)
         new_critic_state, critic_info = agent.critic_network.apply_loss_fn(critic_loss_fn)
         agent._critic_target_update(new_critic_state)
         return agent.replace(critic_network=new_critic_state, rng=new_rng), critic_info
+
+    @staticmethod
+    def _flash_critic_step(agent, batch, rng) -> Tuple['OGPOAgent', dict]:
+        """One FlashSAC critic step: TD update, BatchNorm statistics, weight normalization, target EMA."""
+        def loss_fn(p):
+            return agent.flash_critic_loss(batch, p, rng)
+        grads, (info, new_batch_stats) = jax.grad(loss_fn, has_aux=True)(agent.critic_network.params)
+        new_critic_state = agent.critic_network.apply_gradients(grads=grads, batch_stats=new_batch_stats)
+        if agent.config.get('flash_weight_norm', True):
+            new_critic_state.params['modules_critic'] = normalize_flash_params(new_critic_state.params['modules_critic'])
+        agent._critic_target_update(new_critic_state)
+        info = {f'critic/{k}': v for k, v in info.items()}
+        info['critic/grad_norm'] = optax.global_norm(grads)
+        return agent.replace(critic_network=new_critic_state), info
 
     @staticmethod
     def critic_update_sb(agent, inputs, success_flag, rng) -> Tuple['OGPOAgent', dict]:
@@ -2678,17 +2807,32 @@ class OGPOAgent(flax.struct.PyTreeNode):
             opt_type = "Muon" if self.config.use_muon else "AdamW"
             print(f"Done: reset actor optimizer with {opt_type} (LR: {self.config.ppo_lr}, scheduler: {self.config.actor_scheduler})")
 
-        new_critic_tx = create_optimizer(
-            lr_schedule=critic_lr_schedule,
-            use_muon=self.config.use_muon,
-            clip_grad_norm=self.config.clip_grad_norm,
-            weight_decay=self.config.critic_weight_decay,
-            muon_beta=self.config.muon_beta,
-            muon_ns_steps=self.config.muon_ns_steps,
-            muon_nesterov=self.config.muon_nesterov,
-        )
-        print(f"Done: reset critic optimizer with {'Muon' if self.config.use_muon else 'AdamW'} "
-              f"(LR: {self.config.critic_lr}, scheduler: {self.config.critic_scheduler})")
+        use_flash_optimizer = self.config.get('flash_optimizer', None)
+        if use_flash_optimizer is None:
+            use_flash_optimizer = self.config.get('critic_type', 'mlp') == 'flash'
+        if use_flash_optimizer:
+            # FlashSAC: Adam (no weight decay, no clipping), cosine decay flash_lr -> flash_lr_end.
+            flash_lr = float(self.config.get('flash_lr', 3e-4))
+            flash_lr_end = float(self.config.get('flash_lr_end', 1.5e-4))
+            flash_schedule = optax.cosine_decay_schedule(
+                init_value=flash_lr,
+                decay_steps=int(self.config.get('flash_lr_decay_steps', 2_000_000)),
+                alpha=flash_lr_end / flash_lr,
+            )
+            new_critic_tx = optax.inject_hyperparams(optax.adam)(learning_rate=flash_schedule)
+            print(f"Done: reset critic optimizer with Adam (FlashSAC, LR: {flash_lr} -> {flash_lr_end}, cosine)")
+        else:
+            new_critic_tx = create_optimizer(
+                lr_schedule=critic_lr_schedule,
+                use_muon=self.config.use_muon,
+                clip_grad_norm=self.config.clip_grad_norm,
+                weight_decay=self.config.critic_weight_decay,
+                muon_beta=self.config.muon_beta,
+                muon_ns_steps=self.config.muon_ns_steps,
+                muon_nesterov=self.config.muon_nesterov,
+            )
+            print(f"Done: reset critic optimizer with {'Muon' if self.config.use_muon else 'AdamW'} "
+                  f"(LR: {self.config.ppo_lr}, scheduler: {self.config.critic_scheduler})")
 
         new_actor_opt_state = new_actor_tx.init(self.actor_network.params)
         new_actor_network = self.actor_network.replace(tx=new_actor_tx, opt_state=new_actor_opt_state, step=1)
@@ -2876,7 +3020,22 @@ class OGPOAgent(flax.struct.PyTreeNode):
                 two_tier_fused_dim=config.get('two_tier_fused_dim', 0),
             )
 
-        if c_backbone == 'tf':
+        if config.get('critic_type', 'mlp') == 'flash':
+            unsupported = [k for k in ('use_mip_q', 'use_value_fn', 'use_success_buffer_q', 'q_variance_reduction',
+                                       'chi_po', 'kl_reg', 'mc_regression', 'use_one_step_for_targets')
+                           if config.get(k, False)]
+            assert encoders.get('critic') is None and not unsupported, \
+                f"critic_type=flash supports a state-based Q-ensemble only (unsupported: {unsupported})"
+            critic_def = FlashCritic(
+                num_ensembles=config['num_qs'],
+                hidden_dim=config.get('flash_hidden_dim', 256),
+                num_blocks=config.get('flash_num_blocks', 2),
+                expansion=config.get('flash_expansion', 4),
+                num_bins=config.get('flash_num_bins', 101),
+                g_max=config.get('flash_g_max', 5.0),
+                norm_type=config.get('flash_norm', 'batch'),
+            )
+        elif c_backbone == 'tf':
             critic_def = ValueTF(
                 hidden_dim=config.tf_q_embed_dim,
                 action_dim=action_dim,
@@ -3157,13 +3316,22 @@ class OGPOAgent(flax.struct.PyTreeNode):
             )
         else:
             actor_params = actor_net_def.init(actor_rng, **actor_args)['params']
-            critic_params = critic_net_def.init(critic_rng, **critic_args)['params']
+            critic_variables = critic_net_def.init(critic_rng, **critic_args)
+            critic_params = critic_variables['params']
 
             if _has_trainable_encoder:
                 raise NotImplementedError("Encoder-aware optimizer not available on this branch")
 
             actor_state = TrainState.create(actor_net_def, actor_params, actor_tx)
-            critic_state = TrainState.create(critic_net_def, critic_params, critic_tx)
+            if config.get('critic_type', 'mlp') == 'flash':
+                if config.get('flash_weight_norm', True):
+                    critic_params['modules_critic'] = normalize_flash_params(critic_params['modules_critic'])
+                critic_state = TrainStateWithStats.create(
+                    critic_net_def, critic_params, critic_tx,
+                    batch_stats=dict(critic_variables.get('batch_stats', {})),
+                )
+            else:
+                critic_state = TrainState.create(critic_net_def, critic_params, critic_tx)
 
         # Initialize target networks.
         actor_params = actor_state.params
@@ -3223,4 +3391,5 @@ class OGPOAgent(flax.struct.PyTreeNode):
 
         config.ob_dims = ob_dims
         config.action_dim = action_dim
-        return cls(rng, actor_state, critic_state, config, one_step_network=one_step_state)
+        reward_scale = jnp.float32(1.0) if config.get('critic_type', 'mlp') == 'flash' else None
+        return cls(rng, actor_state, critic_state, config, one_step_network=one_step_state, reward_scale=reward_scale)

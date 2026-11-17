@@ -23,6 +23,30 @@ ALGORITHMS_WITH_PHASES = {'ogpo', 'bptt'}
 ALGORITHMS_DUAL_EVAL = {'ogpo', 'expo'}
 
 
+class _ReturnScaler:
+    """FlashSAC reward scaling: rewards are divided by max(std(G), max|G| / g_max), where G is the
+    running discounted return. Mirrors flash_rl/agents/utils/reward_normalization.py."""
+
+    def __init__(self, discount: float, g_max: float, eps: float = 1e-8):
+        self.discount, self.g_max, self.eps = discount, g_max, eps
+        self.G, self.G_abs_max = 0.0, 0.0
+        self.mean, self.var, self.count = 0.0, 1.0, 0.0
+
+    def update(self, reward: float, done: bool):
+        self.G = self.discount * (1.0 - float(done)) * self.G + reward
+        self.G_abs_max = max(self.G_abs_max, abs(self.G))
+        # Parallel-variance update with a single sample (count offset 1e-4 as in FlashSAC's RunningMeanStd)
+        delta = self.G - self.mean
+        total = self.count + 1.0
+        self.mean += delta / total
+        self.var = (self.var * (self.count + 1e-4) + delta ** 2 * self.count / total) / total
+        self.count = total
+
+    @property
+    def scale(self) -> float:
+        return max(float(np.sqrt(self.var + self.eps)), self.G_abs_max / self.g_max)
+
+
 def _wrap_actor_for_frozen_encoder(fn, enc_fn, actor_uses_state=False, use_full_state=True):
     """Wrap an actor function to encode images before calling (frozen encoder mode).
 
@@ -457,6 +481,11 @@ def run_online_rl(
     # online loop (collect env steps with the base actor, then run critic updates
     # back-to-back). Only safe when bc_refine is not set, otherwise it would
     # reverse the intended BC-refine-then-q_warmup ordering.
+    agent_cfg = getattr(agent, 'config', {})
+    return_scaler = None
+    if agent_cfg.get('critic_type', 'mlp') == 'flash' and agent_cfg.get('flash_reward_norm', True):
+        return_scaler = _ReturnScaler(discount, agent_cfg.get('flash_g_max', 5.0))
+
     do_phase_split_q_warmup = (
         has_phases and q_warmup_steps > 0 and bc_refine_steps == 0 and not is_resumed
     )
@@ -470,6 +499,11 @@ def run_online_rl(
             use_success_buffer=use_success_buffer, mc_regression=mc_regression,
             encode_fn=encode_fn,
         )
+        if return_scaler is not None:
+            # Warmup collection bypasses the main loop, so feed its transitions (stored in order) to the scaler.
+            for r, d in zip(replay_buffer['rewards'][:replay_buffer.size], replay_buffer['terminals'][:replay_buffer.size]):
+                return_scaler.update(float(r), bool(d))
+            agent = agent.replace(reward_scale=jnp.float32(return_scaler.scale))
         agent, log_step = _q_warmup_train(
             agent=agent, replay_buffer=replay_buffer, train_dataset=train_dataset,
             logger=logger,
@@ -549,6 +583,8 @@ def run_online_rl(
             next_ob = np.asarray(encode_fn(_state_for_encoder(next_ob, next_ob_full_state, _use_full_state)[None], next_ob_images[None])[0])
             next_ob_images = None
         done = terminated or truncated
+        if return_scaler is not None:
+            return_scaler.update(float(int_reward), done)
 
         env_info = {k: v for k, v in info.items() if k.startswith("distance")}
         if env_info:
@@ -632,6 +668,9 @@ def run_online_rl(
         if use_success_buffer:
             batch_success, success_flag = _sample_success_batch(replay_buffer, success_buffer_batch_size,
                                                                 utd_ratio, horizon_length, discount)
+
+        if return_scaler is not None:
+            agent = agent.replace(reward_scale=jnp.float32(return_scaler.scale))
 
         if has_phases and i < bc_refine_steps:
             if batch_success is None:

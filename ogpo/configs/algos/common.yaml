@@ -261,6 +261,24 @@ agent:
   num_bins: 256
   action_repeat: false
 
+  # FlashSAC-style critic (critic_type: flash; OGPO only). Each piece can be switched off for ablations.
+  # Ensemble size and target aggregation reuse num_qs / q_agg (FlashSAC: num_qs=2, q_agg=min).
+  critic_type: mlp            # mlp | flash
+  flash_hidden_dim: 256
+  flash_num_blocks: 2
+  flash_expansion: 4
+  flash_norm: batch           # batch | layer
+  flash_num_bins: 101         # categorical atoms on [-flash_g_max, flash_g_max]; 1 = scalar MSE head
+  flash_g_max: 5.0            # support bound, in reward-normalized units when flash_reward_norm is on
+  flash_weight_norm: true     # project weights to the unit sphere after every critic step
+  flash_cross_batch: true     # critic and target share BatchNorm stats over [(s, a); (s', a')]
+  flash_reward_norm: true     # divide rewards by max(std(G), max|G| / flash_g_max)
+  flash_optimizer: null       # critic optimizer: Adam, cosine flash_lr -> flash_lr_end over flash_lr_decay_steps
+                              # (else OGPO's AdamW at ppo_lr). null = on for critic_type=flash only; also usable with mlp
+  flash_lr: 3e-4
+  flash_lr_end: 1.5e-4
+  flash_lr_decay_steps: 2000000
+
   # Best-of-N
   best_of_n: 8
 
