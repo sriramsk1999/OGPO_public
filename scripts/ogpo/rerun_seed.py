@@ -51,6 +51,16 @@ def main():
             sys.exit(f"--set {k}: unknown key (not in the source run's flags.json)")
         overrides[k] = v  # parsed by main.py's _parse_value
 
+    # flash_optimizer changed meaning on 2026-11-14: it used to apply only to critic_type=flash, and now
+    # applies to any critic. Older MLP-critic runs recorded flash_optimizer=True (a script default) that
+    # was ignored at the time, so replaying it verbatim would silently switch their critic optimizer.
+    explicit = {s.split("=", 1)[0] for s in args.set}
+    if (str(overrides.get("agent.critic_type", "mlp")) != "flash" and overrides.get("agent.flash_optimizer") is True
+            and "agent.flash_optimizer" not in explicit):
+        sys.exit("source run has an MLP critic with flash_optimizer=True; older runs ignored this flag "
+                 "(they trained with AdamW). Pass --set agent.flash_optimizer=false to replay that run, "
+                 "or --set agent.flash_optimizer=true if you really want the FlashSAC optimizer.")
+
     # run_name and restore_actor_path may have been changed with --set; use the effective values.
     target = os.path.join(os.path.dirname(run_dir), f"{overrides['experiment.run_name']}seed{args.seed}")
     if os.path.exists(target):
