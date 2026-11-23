@@ -73,6 +73,29 @@ def get_env_maker(env_name: str) -> Callable:
     return make_env
 
 
+class RebuildableVectorEnv:
+    """A vector env that can be rebuilt from its factory after a worker crashes.
+
+    gymnasium's AsyncVectorEnv shuts down a worker that raised (e.g. a rare MuJoCo
+    FatalError) and stays unusable afterwards; rebuild() replaces it with a fresh one.
+    Every other attribute and method is delegated to the wrapped env.
+    """
+
+    def __init__(self, factory: Callable[[], Any]):
+        self._factory = factory
+        self._env = factory()
+
+    def rebuild(self):
+        try:
+            self._env.close(terminate=True)
+        except Exception:
+            pass
+        self._env = self._factory()
+
+    def __getattr__(self, name):
+        return getattr(self._env, name)
+
+
 def make_vectorized_env(
     env_name: str,
     num_envs: int,

@@ -9,6 +9,12 @@ from sklearn.preprocessing import StandardScaler
 import tqdm
 import umap
 
+try:  # rare MuJoCo contact-limit errors (e.g. "mj_narrowphase: ... expected at most 8") must not kill a run
+    import mujoco
+    SIM_ERRORS = (mujoco.FatalError,)
+except ImportError:  # pragma: no cover
+    SIM_ERRORS = ()
+
 
 def _supported_kwargs(fn):
     """Set of kwargs `fn` accepts, or None if it takes **kwargs (anything)."""
@@ -591,3 +597,21 @@ def evaluate_parallel(envs, agent, FLAGS, action_dim, global_steps, actor_fn=Non
         visualize_q_diagnostics(scatter_data, episode_q_mc_sequences, actions_data, global_steps, suffix, dir_suffix=FLAGS.run_name)
 
     return final_stats
+
+
+def evaluate_parallel_resilient(envs, agent, FLAGS, action_dim, global_steps, **kwargs):
+    """evaluate_parallel that survives a simulator error in a worker.
+
+    gymnasium's AsyncVectorEnv shuts down a worker that raised, leaving the vector env unusable.
+    If `envs` can be rebuilt (RebuildableVectorEnv), rebuild it and redo the evaluation once with
+    seeds shifted by one (the same seeds would replay the same failing episode).
+    """
+    try:
+        return evaluate_parallel(envs, agent, FLAGS, action_dim, global_steps, **kwargs)
+    except SIM_ERRORS as e:
+        if not hasattr(envs, 'rebuild'):
+            raise
+        print(f"[eval] simulator error at step {global_steps}: {e!r}; rebuilding eval envs and "
+              f"re-running this evaluation with seeds offset by 1", flush=True)
+        envs.rebuild()
+        return evaluate_parallel(envs, agent, FLAGS, action_dim, global_steps + 1, **kwargs)

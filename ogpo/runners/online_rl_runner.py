@@ -12,10 +12,11 @@ import tqdm
 
 from ogpo.agents.modules.flax_utils import save_agent
 from ogpo.utils.datasets import Dataset, ReplayBuffer
-from ogpo.utils.evaluation import evaluate, evaluate_parallel, _split_obs
+from ogpo.utils.evaluation import evaluate, evaluate_parallel_resilient, _split_obs, SIM_ERRORS as _SIM_ERRORS
 from ogpo.utils.main_helper import LoggingHelper, save_rolling_checkpoint, create_success_buffer_batch
 from ogpo.utils.mem_monitor import log_memory
 from ogpo.utils.sharding import shard_batch
+
 
 ALGORITHMS_WITH_BATCH_BC = {'ogpo', 'bptt', 'expo'}
 ALGORITHMS_PURE_ONLINE = {'dsrl', 'dsrl_bon', 'dsrl_plus_expo'}
@@ -122,7 +123,7 @@ def _run_evaluation(agent, eval_env, eval_envs, eval_flags, action_dim,
             actor_fn=actor_fn, env_name=run_name, plot=plot, encode_fn=encode_fn,
         )
     else:
-        eval_info = evaluate_parallel(
+        eval_info = evaluate_parallel_resilient(
             eval_envs, agent, eval_flags, action_dim, log_step,
             actor_fn=actor_fn, plot=plot, encode_fn=encode_fn,
         )
@@ -577,7 +578,23 @@ def run_online_rl(
                 action_queue.append(a)
         action = action_queue.pop(0)
 
-        raw_next_ob, int_reward, terminated, truncated, info = env.step(action)
+        try:
+            raw_next_ob, int_reward, terminated, truncated, info = env.step(action)
+        except _SIM_ERRORS as e:
+            # Discard the partial episode (never added to the buffer) and start a fresh one.
+            print(f"[train] simulator error at online step {i}: {e!r}; discarding the current episode "
+                  f"({len(trajectory_buffer)} transitions) and resetting", flush=True)
+            trajectory_buffer = []
+            action_queue = []
+            if return_scaler is not None:
+                return_scaler.G = 0.0
+            episode_counter += 1
+            raw_ob, _ = env.reset(seed=seed + 10000 + episode_counter)
+            ob, ob_images, ob_full_state = _split_obs(raw_ob)
+            if encode_fn is not None and ob_images is not None:
+                ob = np.asarray(encode_fn(_state_for_encoder(ob, ob_full_state, _use_full_state)[None], ob_images[None])[0])
+                ob_images = None
+            continue
         next_ob, next_ob_images, next_ob_full_state = _split_obs(raw_next_ob)
         if encode_fn is not None and next_ob_images is not None:
             next_ob = np.asarray(encode_fn(_state_for_encoder(next_ob, next_ob_full_state, _use_full_state)[None], next_ob_images[None])[0])

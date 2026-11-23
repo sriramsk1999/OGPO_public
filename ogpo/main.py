@@ -20,6 +20,7 @@ from envs.ogbench_utils import make_ogbench_env_and_datasets
 from ogpo.utils.config_loader import load_config, parse_cli_args, config_to_agent_dict
 from ogpo.agents.modules.flax_utils import save_agent
 from ogpo.utils.main_helper import (
+    RebuildableVectorEnv,
     make_vectorized_env,
     get_checkpoint_dir,
     load_rolling_checkpoint,
@@ -190,13 +191,13 @@ def main():
     n_eval_envs = eval_config["n_eval_envs"]
     eval_envs = None
     if n_eval_envs > 1:
-        eval_envs = make_vectorized_env(
+        eval_envs = RebuildableVectorEnv(lambda: make_vectorized_env(
             env_name,
             num_envs=n_eval_envs,
             seed=seed + 1000,
             rew_fn=env_config["rew_fn"],
             post_success_steps=env_config.get("post_success_steps", 0),
-        )
+        ))
 
     random.seed(seed)
     np.random.seed(seed)

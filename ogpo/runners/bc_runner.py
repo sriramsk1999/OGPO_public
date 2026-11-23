@@ -7,7 +7,7 @@ import jax
 import tqdm
 
 from ogpo.agents.modules.flax_utils import save_agent
-from ogpo.utils.evaluation import evaluate, evaluate_parallel
+from ogpo.utils.evaluation import evaluate, evaluate_parallel, evaluate_parallel_resilient
 from ogpo.utils.main_helper import LoggingHelper
 from ogpo.utils.mem_monitor import log_memory
 from ogpo.utils.sharding import shard_batch_flat
@@ -46,7 +46,7 @@ def _run_evaluation(agent, eval_env, eval_envs, eval_flags, action_dim,
             actor_fn=actor_fn, env_name=run_name, plot=plot, encode_fn=encode_fn,
         )
     else:
-        eval_info = evaluate_parallel(
+        eval_info = evaluate_parallel_resilient(
             eval_envs, agent, eval_flags, action_dim, log_step,
             actor_fn=actor_fn, plot=plot, encode_fn=encode_fn,
         )
